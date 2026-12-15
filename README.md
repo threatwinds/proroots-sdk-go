@@ -113,6 +113,7 @@ Every example below is compile-checked in CI (`go build ./examples/...`) and run
 | [fork_branches](examples/fork_branches/main.go) | Branching a git-backed conversation (`ForkConversation`) into parallel review runs | `go run ./examples/fork_branches` |
 | [automations_sse](examples/automations_sse/main.go) | HMAC-SHA256 webhook trigger (`TriggerAutomationWebhook`), live SSE (`StreamAutomationRun`), and approval gate | `AUTOMATION_ID=my-flow go run ./examples/automations_sse` |
 | [recall_and_team](examples/recall_and_team/main.go) | Cross-session memory search (`SearchRecall`), listing teammates/channels, and posting to a channel | `go run ./examples/recall_and_team` |
+| [structured_hooks](examples/structured_hooks/main.go) | `ConnectOrSpawn`, `NewTypedTool[T]`, `SchemaFor[T]` + `DecodeStructured[T]`, `OnPreToolUse`/`OnPostToolUse` hooks, per-turn overrides & `MaxCostUSD` | `go run ./examples/structured_hooks` |
 
 ## API Reference
 
@@ -131,10 +132,11 @@ Every example below is compile-checked in CI (`go build ./examples/...`) and run
 - `UploadAttachment(ctx, convID, filename, mimeType, data)` / `SendMessage(ctx, convID, agentID, content, attachmentIDs)`
 - `ListCommands(ctx, convID)` / `RunSlashCommand(ctx, convID, name, argument)`
 
-### Client-Contributed Tools
-1. Call `DeclareClientTools(ctx, convID, defs)` before running a turn.
-2. Provide matching functions in `TurnOptions.ToolHandlers` (or call `ResolveClientTool(ctx, runID, ev.ApprovalID, output, errMsg)` manually when using `StreamRun`).
-3. Call `ClearClientTools(ctx, convID)` (e.g. via `defer`) when your process finishes.
+### Client-Contributed Tools, Typed Schemas & Managed Server
+1. Build strongly-typed Go tools with zero raw JSON Schema boilerplate via `NewTypedTool[In](name, desc, fn)` (reads `json`, `desc`, and `enum` struct tags) and pass them in `TurnOptions.TypedTools` (auto-declared and auto-cleared) — or call `DeclareClientTools` / `ClearClientTools` manually.
+2. Request schema-constrained JSON output with `TurnOptions.OutputSchema: proroots.SchemaFor[MyStruct]()` and decode with `proroots.DecodeStructured[MyStruct](res)`.
+3. Enforce deterministic guardrails per turn via `OnPreToolUse` / `OnPostToolUse` (`HookDecision{Action: "allow" | "deny" | "modify", UpdatedInput, UpdatedOutput, InjectContext}`) plus per-turn `SystemPrompt`, `ModelRef`, `AllowedTools`, `MaxTurns`, and `MaxCostUSD` (with `res.CostUSD` & `res.Turns` reported on completion).
+4. Use `proroots.ConnectOrSpawn(ctx, proroots.SpawnOptions{})` (with `defer mc.Close()`) to attach to a running server or automatically spawn a local `proroots` subprocess on a free loopback port.
 
 ### Runs, Approvals & Streaming
 - `RunTurn(ctx, TurnOptions)` — high-level orchestrator (send + WebSocket stream + client tools + approvals + questions).
@@ -156,8 +158,9 @@ Every example below is compile-checked in CI (`go build ./examples/...`) and run
 | `EventQuestionRequest` | `question_request` | Waiting for `AnswerQuestion` (`QuestionID`, `Content`, `Input`) |
 | `EventQuestionAnswered` | `question_answered` | Question resolved (`QuestionID`) |
 | `EventClientToolRequest` | `client_tool_request` | Waiting for `ResolveClientTool` (`ApprovalID` = request ID, `Tool`, `Input`) |
+| `EventHookRequest` | `hook_request` | Waiting for `ResolveClientHook` (`HookID`, `HookEvent`: `pre_tool_use` / `post_tool_use`, `Tool`, `Input`, `Output`) |
 | `EventDelegateStarted` / `Completed` / `Failed` | `delegate_*` | Sub-agent delegation lifecycle (`DelegationID`, `Agent`) |
-| `EventRunCompleted` | `run_completed` | Terminal success (`PromptTokens`, `CompletionTokens`, `TotalTokens`, `DurationMS`) |
+| `EventRunCompleted` | `run_completed` | Terminal success (`PromptTokens`, `CompletionTokens`, `TotalTokens`, `CostUSD`, `Turns`, `StructuredOutput`, `DurationMS`) |
 | `EventRunFailed` | `run_failed` | Terminal failure or cancellation (`Error`, `DurationMS`) |
 
 ### Automations, Recall & Team Channels

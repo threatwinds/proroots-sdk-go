@@ -118,6 +118,7 @@ const (
 	EventClientToolRequest      EventType = "client_tool_request"
 	EventQueuedMessageDelivered EventType = "queued_message_delivered"
 	EventMemoryRetrieved        EventType = "memory_retrieved"
+	EventHookRequest            EventType = "hook_request"
 )
 
 // RunEvent is one event received from GET /api/runs/{id}/stream or /events.
@@ -132,14 +133,51 @@ type RunEvent struct {
 	ToolCallID       string    `json:"tool_call_id,omitempty"`
 	Input            any       `json:"input,omitempty"`
 	Output           string    `json:"output,omitempty"`
-	ApprovalID       string    `json:"approval_id,omitempty"`
-	QuestionID       string    `json:"question_id,omitempty"`
-	MessageID        int64     `json:"message_id,omitempty"`
-	PromptTokens     int       `json:"prompt_tokens,omitempty"`
-	CompletionTokens int       `json:"completion_tokens,omitempty"`
-	TotalTokens      int       `json:"total_tokens,omitempty"`
-	Error            string    `json:"error,omitempty"`
-	DurationMS       int64     `json:"duration_ms,omitempty"`
+	ApprovalID       string          `json:"approval_id,omitempty"`
+	QuestionID       string          `json:"question_id,omitempty"`
+	HookID           string          `json:"hook_id,omitempty"`
+	HookEvent        string          `json:"hook_event,omitempty"`
+	MessageID        int64           `json:"message_id,omitempty"`
+	PromptTokens     int             `json:"prompt_tokens,omitempty"`
+	CompletionTokens int             `json:"completion_tokens,omitempty"`
+	TotalTokens      int             `json:"total_tokens,omitempty"`
+	CostUSD          float64         `json:"cost_usd,omitempty"`
+	Turns            int             `json:"turns,omitempty"`
+	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
+	Error            string          `json:"error,omitempty"`
+	DurationMS       int64           `json:"duration_ms,omitempty"`
+}
+
+// HookDecision is returned by a PreToolUse or PostToolUse hook handler and
+// delivered via POST /api/runs/{id}/hook-result.
+type HookDecision struct {
+	// Action is "allow" (default when empty), "deny", or "modify".
+	Action string `json:"action"`
+	// Reason explains why the call was denied when Action == "deny".
+	Reason string `json:"reason,omitempty"`
+	// UpdatedInput replaces tool arguments on pre_tool_use when Action == "modify".
+	UpdatedInput map[string]any `json:"updated_input,omitempty"`
+	// UpdatedOutput replaces model-facing output on post_tool_use when Action == "modify".
+	UpdatedOutput *string `json:"updated_output,omitempty"`
+	// InjectContext appends extra deterministic context onto the tool result sent to the model.
+	InjectContext string `json:"inject_context,omitempty"`
+}
+
+// SendMessageOptions configures POST /api/conversations/{id}/messages with
+// optional per-turn overrides, structured outputs, budgets, and client hooks.
+type SendMessageOptions struct {
+	ConversationID  string
+	AgentID         string
+	Content         string
+	AttachmentIDs   []string
+	OutputSchema    map[string]any
+	SystemPrompt    string
+	ModelRef        string
+	AllowedTools    []string
+	HasAllowedTools bool
+	MaxTurns        int
+	MaxCostUSD      float64
+	ClientHooks     []string
 }
 
 // RunRecord describes a persisted run from GET /api/runs or /api/runs/{id}.

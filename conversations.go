@@ -239,16 +239,53 @@ func (c *Client) ForkConversation(ctx context.Context, id string) (Conversation,
 // SendMessage appends a user message to a conversation and starts an agent run,
 // returning the new run ID.
 func (c *Client) SendMessage(ctx context.Context, conversationID, agentID, content string, attachmentIDs []string) (string, error) {
-	seg, err := escapeSegment(conversationID)
+	return c.SendMessageWithOptions(ctx, SendMessageOptions{
+		ConversationID: conversationID,
+		AgentID:        agentID,
+		Content:        content,
+		AttachmentIDs:  attachmentIDs,
+	})
+}
+
+// SendMessageWithOptions appends a user message and starts a run with optional
+// per-turn overrides (OutputSchema, SystemPrompt, ModelRef, AllowedTools,
+// MaxTurns, MaxCostUSD, ClientHooks).
+func (c *Client) SendMessageWithOptions(ctx context.Context, opts SendMessageOptions) (string, error) {
+	seg, err := escapeSegment(opts.ConversationID)
 	if err != nil {
 		return "", err
 	}
 	body := map[string]any{
-		"agent_id": agentID,
-		"content":  content,
+		"agent_id": opts.AgentID,
+		"content":  opts.Content,
 	}
-	if len(attachmentIDs) > 0 {
-		body["attachment_ids"] = attachmentIDs
+	if len(opts.AttachmentIDs) > 0 {
+		body["attachment_ids"] = opts.AttachmentIDs
+	}
+	if len(opts.OutputSchema) > 0 {
+		body["output_schema"] = opts.OutputSchema
+	}
+	if opts.SystemPrompt != "" {
+		body["system_prompt"] = opts.SystemPrompt
+	}
+	if opts.ModelRef != "" {
+		body["model_ref"] = opts.ModelRef
+	}
+	if opts.HasAllowedTools || len(opts.AllowedTools) > 0 {
+		list := opts.AllowedTools
+		if list == nil {
+			list = []string{}
+		}
+		body["allowed_tools"] = list
+	}
+	if opts.MaxTurns > 0 {
+		body["max_turns"] = opts.MaxTurns
+	}
+	if opts.MaxCostUSD > 0 {
+		body["max_cost_usd"] = opts.MaxCostUSD
+	}
+	if len(opts.ClientHooks) > 0 {
+		body["client_hooks"] = opts.ClientHooks
 	}
 	var out struct {
 		RunID string `json:"run_id"`

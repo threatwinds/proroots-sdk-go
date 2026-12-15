@@ -114,6 +114,36 @@ func (c *Client) ResolveClientTool(ctx context.Context, runID, requestID, output
 	}, nil)
 }
 
+// ResolveClientHook delivers a synchronous PreToolUse or PostToolUse hook
+// decision via POST /api/runs/{id}/hook-result.
+func (c *Client) ResolveClientHook(ctx context.Context, runID, hookID string, dec HookDecision) error {
+	seg, err := escapeSegment(runID)
+	if err != nil {
+		return err
+	}
+	action := dec.Action
+	if action == "" {
+		action = "allow"
+	}
+	body := map[string]any{
+		"hook_id": hookID,
+		"action":  action,
+	}
+	if dec.Reason != "" {
+		body["reason"] = dec.Reason
+	}
+	if dec.UpdatedInput != nil {
+		body["updated_input"] = dec.UpdatedInput
+	}
+	if dec.UpdatedOutput != nil {
+		body["updated_output"] = *dec.UpdatedOutput
+	}
+	if dec.InjectContext != "" {
+		body["inject_context"] = dec.InjectContext
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/runs/"+seg+"/hook-result", body, nil)
+}
+
 func (c *Client) runStreamURL(runID string) (string, error) {
 	seg, err := escapeSegment(runID)
 	if err != nil {
@@ -201,14 +231,38 @@ type ApprovalHandler func(ctx context.Context, ev RunEvent) ApprovalDecision
 // QuestionHandler answers a pending question_request (plain text or JSON).
 type QuestionHandler func(ctx context.Context, ev RunEvent) (string, error)
 
+// HookHandler intercepts a pre_tool_use or post_tool_use hook_request event.
+type HookHandler func(ctx context.Context, ev RunEvent) HookDecision
+
 // TurnOptions configures high-level RunTurn orchestration.
 type TurnOptions struct {
 	ConversationID string
 	AgentID        string
 	Content        string
 	AttachmentIDs  []string
+	// TypedTools registers strongly-typed Go functions (built via NewTypedTool)
+	// automatically before the turn and clears them on return.
+	TypedTools []TypedTool
 	// ToolHandlers maps client-contributed tool names to local Go functions.
 	ToolHandlers map[string]ToolHandler
+	// OutputSchema requests schema-constrained JSON output (use SchemaFor[T]()).
+	OutputSchema map[string]any
+	// SystemPrompt overrides the agent's base system prompt for this run only.
+	SystemPrompt string
+	// ModelRef overrides the agent's model ("provider/model") for this run only.
+	ModelRef string
+	// AllowedTools narrows the tools available for this run (intersection only).
+	// Set HasAllowedTools=true with an empty slice to disable all tools.
+	AllowedTools    []string
+	HasAllowedTools bool
+	// MaxTurns bounds model iterations for this run when > 0.
+	MaxTurns int
+	// MaxCostUSD bounds cumulative estimated USD spend for this run when > 0.
+	MaxCostUSD float64
+	// OnPreToolUse intercepts every tool call before permissions and execution.
+	OnPreToolUse HookHandler
+	// OnPostToolUse intercepts every tool result after execution.
+	OnPostToolUse HookHandler
 	// OnApproval handles approval_request events (defaults to deny when nil).
 	OnApproval ApprovalHandler
 	// OnQuestion handles question_request events.
@@ -223,19 +277,59 @@ type TurnResult struct {
 	Status           string // "completed" | "failed" | "cancelled"
 	Text             string
 	Thinking         string
+	StructuredOutput json.RawMessage
 	Error            string
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	CostUSD          float64
+	Turns            int
 	DurationMS       int64
 	Events           []RunEvent
 }
 
 // RunTurn sends a message in a conversation, streams live events, executes any
-// registered client-side tool callbacks, handles approval and question callbacks,
+// registered client-side tool callbacks, handles hook/approval/question callbacks,
 // and returns the accumulated TurnResult when the run completes.
 func (c *Client) RunTurn(ctx context.Context, opts TurnOptions) (TurnResult, error) {
-	runID, err := c.SendMessage(ctx, opts.ConversationID, opts.AgentID, opts.Content, opts.AttachmentIDs)
+	handlers := make(map[string]ToolHandler, len(opts.ToolHandlers)+len(opts.TypedTools))
+	for k, v := range opts.ToolHandlers {
+		handlers[k] = v
+	}
+	if len(opts.TypedTools) > 0 {
+		defs := make([]ClientToolDef, 0, len(opts.TypedTools))
+		for _, tt := range opts.TypedTools {
+			defs = append(defs, tt.Def)
+			handlers[tt.Def.Name] = tt.Handler
+		}
+		if err := c.DeclareClientTools(ctx, opts.ConversationID, defs); err != nil {
+			return TurnResult{}, err
+		}
+		defer c.ClearClientTools(context.Background(), opts.ConversationID)
+	}
+
+	var clientHooks []string
+	if opts.OnPreToolUse != nil {
+		clientHooks = append(clientHooks, "pre_tool_use")
+	}
+	if opts.OnPostToolUse != nil {
+		clientHooks = append(clientHooks, "post_tool_use")
+	}
+
+	runID, err := c.SendMessageWithOptions(ctx, SendMessageOptions{
+		ConversationID:  opts.ConversationID,
+		AgentID:         opts.AgentID,
+		Content:         opts.Content,
+		AttachmentIDs:   opts.AttachmentIDs,
+		OutputSchema:    opts.OutputSchema,
+		SystemPrompt:    opts.SystemPrompt,
+		ModelRef:        opts.ModelRef,
+		AllowedTools:    opts.AllowedTools,
+		HasAllowedTools: opts.HasAllowedTools,
+		MaxTurns:        opts.MaxTurns,
+		MaxCostUSD:      opts.MaxCostUSD,
+		ClientHooks:     clientHooks,
+	})
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -263,7 +357,7 @@ func (c *Client) RunTurn(ctx context.Context, opts TurnOptions) (TurnResult, err
 			go func(ev RunEvent) {
 				defer wg.Done()
 				var out, errMsg string
-				if handler := opts.ToolHandlers[ev.Tool]; handler != nil {
+				if handler := handlers[ev.Tool]; handler != nil {
 					inMap, _ := ev.Input.(map[string]any)
 					if inMap == nil {
 						if b, merr := json.Marshal(ev.Input); merr == nil {
@@ -279,6 +373,23 @@ func (c *Client) RunTurn(ctx context.Context, opts TurnOptions) (TurnResult, err
 					errMsg = fmt.Sprintf("no client tool handler registered for %q", ev.Tool)
 				}
 				_ = c.ResolveClientTool(ctx, runID, ev.ApprovalID, out, errMsg)
+			}(ev)
+		case EventHookRequest:
+			wg.Add(1)
+			go func(ev RunEvent) {
+				defer wg.Done()
+				dec := HookDecision{Action: "allow"}
+				switch ev.HookEvent {
+				case "pre_tool_use":
+					if opts.OnPreToolUse != nil {
+						dec = opts.OnPreToolUse(ctx, ev)
+					}
+				case "post_tool_use":
+					if opts.OnPostToolUse != nil {
+						dec = opts.OnPostToolUse(ctx, ev)
+					}
+				}
+				_ = c.ResolveClientHook(ctx, runID, ev.HookID, dec)
 			}(ev)
 		case EventApprovalRequest:
 			wg.Add(1)
@@ -307,6 +418,9 @@ func (c *Client) RunTurn(ctx context.Context, opts TurnOptions) (TurnResult, err
 			res.PromptTokens = ev.PromptTokens
 			res.CompletionTokens = ev.CompletionTokens
 			res.TotalTokens = ev.TotalTokens
+			res.CostUSD = ev.CostUSD
+			res.Turns = ev.Turns
+			res.StructuredOutput = ev.StructuredOutput
 			res.DurationMS = ev.DurationMS
 		case EventRunFailed:
 			res.Status = "failed"
