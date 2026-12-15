@@ -182,6 +182,16 @@ func (c *Client) SetConversationReasoningEffort(ctx context.Context, id, effort 
 	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/reasoning-effort", map[string]string{"reasoning_effort": effort}, nil)
 }
 
+// SetConversationRunMode updates PATCH /api/conversations/{id}/run-mode.
+// Valid values are "" (follow workspace default), "sandbox", or "full".
+func (c *Client) SetConversationRunMode(ctx context.Context, id, mode string) error {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/run-mode", map[string]string{"run_mode": mode}, nil)
+}
+
 // CompactConversation calls POST /api/conversations/{id}/compact.
 func (c *Client) CompactConversation(ctx context.Context, id string) (CompactResult, error) {
 	seg, err := escapeSegment(id)

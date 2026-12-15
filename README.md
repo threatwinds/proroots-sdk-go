@@ -1,22 +1,38 @@
 # Proroots Go SDK (`proroots-sdk-go`)
 
-Thin, MIT-licensed Go SDK for building agentic workflows on top of a running [Proroots](https://github.com/threatwinds/proroots) server (API contract `1`).
+[![CI](https://github.com/threatwinds/proroots-sdk-go/actions/workflows/ci.yml/badge.svg)](https://github.com/threatwinds/proroots-sdk-go/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/threatwinds/proroots-sdk-go.svg)](https://pkg.go.dev/github.com/threatwinds/proroots-sdk-go)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Features
+Thin, MIT-licensed Go SDK for building agentic workflows on top of a running [Proroots](https://github.com/threatwinds/proroots) server (`APIContract = 1`).
 
-- **Conversations & Agents**: create, fork, compact, undo/redo, upload attachments, switch tool modes & reasoning effort.
-- **Client-Contributed Tools**: register native Go functions as conversation-scoped tools executed live by Proroots agents (`DeclareClientTools` + `RunTurn`).
-- **Real-Time Streaming & Human-in-the-Loop**: stream WebSocket `RunEvent`s (`StreamRun`), handle scoped tool/browser approvals (`"site"` / `"session"`), and answer structured `question` prompts.
-- **Multi-Step Automations**: create, publish, run, stream SSE updates (`StreamAutomationRun`), approve/reject paused steps, and fire HMAC-SHA256 signed webhooks.
-- **Transport Safety**: refuses to transmit bearer auth tokens over cleartext `http://` to non-loopback hosts.
+`proroots` handles the runtime (LLM routing, memory/recall, Docker sandboxing, browser/shell/LSP tools, vaults, policy enforcement, persistence); this SDK lets your Go code orchestrate conversations, expose native Go functions as agent tools, stream live WebSocket/SSE events, and trigger multi-step automations.
 
-## Install
+## Installation
+
+Requires Go `1.24+`.
 
 ```bash
-go get github.com/threatwinds/proroots-sdk-go
+go get github.com/threatwinds/proroots-sdk-go@latest
 ```
 
-## Quickstart: Agentic Turn with a Custom Go Tool
+## Configuration & Transport Security
+
+`proroots.NewClient(proroots.Options{})` automatically falls back to environment variables when fields are omitted:
+
+| Option | Environment Variable | Default | Notes |
+|---|---|---|---|
+| `BaseURL` | `PROROOTS_URL` | `http://127.0.0.1:8080` | Trailing slash stripped automatically |
+| `AuthToken` | `PROROOTS_AUTH_TOKEN`, then `PROROOTS_API_KEY` | *(empty)* | Sent as `Authorization: Bearer <token>` on HTTP, WebSocket, and SSE |
+| `CallTimeout` | — | `30s` | Per-request timeout when caller `ctx` has no deadline |
+| `UploadTimeout` | — | `5m` | Timeout for multipart file uploads (`UploadAttachment`) |
+
+**Built-in safety defaults:**
+- Refuses to transmit bearer tokens over cleartext `http://` to any non-loopback host (use `https://` for remote servers).
+- Disables automatic HTTP redirects (`http.ErrUseLastResponse`) so `Authorization` headers cannot leak across hosts.
+- Validates and escapes all URL path segments (rejecting `/`, `\`, `..`, control chars).
+
+## Quickstart: Agentic Turn with a Native Go Tool
 
 ```go
 package main
@@ -31,10 +47,7 @@ import (
 
 func main() {
 	ctx := context.Background()
-	client := proroots.NewClient(proroots.Options{
-		// Defaults to PROROOTS_URL (http://127.0.0.1:8080)
-		// and PROROOTS_AUTH_TOKEN / PROROOTS_API_KEY
-	})
+	client := proroots.NewClient(proroots.Options{}) // reads PROROOTS_URL & PROROOTS_AUTH_TOKEN
 
 	cfg, err := client.CheckContract(ctx)
 	if err != nil {
@@ -73,13 +86,111 @@ func main() {
 		OnApproval: func(ctx context.Context, ev proroots.RunEvent) proroots.ApprovalDecision {
 			return proroots.ApprovalDecision{Allowed: true, Scope: "session"}
 		},
+		OnQuestion: func(ctx context.Context, ev proroots.RunEvent) (string, error) {
+			return "Proceed with read-only diagnostics.", nil
+		},
+		OnEvent: func(ev proroots.RunEvent) {
+			if ev.Type == proroots.EventModelChunk {
+				fmt.Print(ev.Content)
+			}
+		},
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(res.Text)
+	fmt.Printf("\n[%s — %d tokens, %dms]\n", res.Status, res.TotalTokens, res.DurationMS)
 }
 ```
+
+## Runnable Examples
+
+Every example below is compile-checked in CI (`go build ./examples/...`) and runs directly against a local `proroots` server:
+
+| Example | What it demonstrates | Run command |
+|---|---|---|
+| [streaming_chat](examples/streaming_chat/main.go) | Contract check, attachment upload, live streaming of `thinking_chunk`, `model_chunk`, and tool activity | `go run ./examples/streaming_chat` |
+| [client_tools](examples/client_tools/main.go) | Native Go callbacks (`DeclareClientTools` + `RunTurn`), policy-based scoped approvals, and `OnQuestion` | `go run ./examples/client_tools` |
+| [fork_branches](examples/fork_branches/main.go) | Branching a git-backed conversation (`ForkConversation`) into parallel review runs | `go run ./examples/fork_branches` |
+| [automations_sse](examples/automations_sse/main.go) | HMAC-SHA256 webhook trigger (`TriggerAutomationWebhook`), live SSE (`StreamAutomationRun`), and approval gate | `AUTOMATION_ID=my-flow go run ./examples/automations_sse` |
+| [recall_and_team](examples/recall_and_team/main.go) | Cross-session memory search (`SearchRecall`), listing teammates/channels, and posting to a channel | `go run ./examples/recall_and_team` |
+
+## API Reference
+
+### Config, Models & Agents
+- `CheckContract(ctx)` — calls `GET /api/config` and verifies `APIContract == 1`.
+- `GetConfig(ctx)` / `GetVersion(ctx)` / `ListModels(ctx)`
+- `ListAgents(ctx)` / `GetAgent(ctx, id)` / `CreateAgentYAML(ctx, id, yamlBytes)` / `DeleteAgent(ctx, id)` / `ReloadAgents(ctx)`
+
+### Conversations & Workspace Control
+- `CreateConversation(ctx, title, cwd)` / `GetConversation(ctx, id)` / `ListConversations(ctx, cwd, cursor)` / `DeleteConversation(ctx, id)`
+- `SetConversationTitle(ctx, id, title)` / `SetConversationCWD(ctx, id, cwd)`
+- `SetConversationToolMode(ctx, id, mode)` — `"auto"` or `"ask"`
+- `SetConversationReasoningEffort(ctx, id, effort)` — e.g. `"low"`, `"medium"`, `"high"`
+- `SetConversationRunMode(ctx, id, mode)` — `""` (workspace default), `"sandbox"`, or `"full"`
+- `CompactConversation(ctx, id)` / `UndoConversation(ctx, id)` / `RedoConversation(ctx, id)` / `ForkConversation(ctx, id)`
+- `UploadAttachment(ctx, convID, filename, mimeType, data)` / `SendMessage(ctx, convID, agentID, content, attachmentIDs)`
+- `ListCommands(ctx, convID)` / `RunSlashCommand(ctx, convID, name, argument)`
+
+### Client-Contributed Tools
+1. Call `DeclareClientTools(ctx, convID, defs)` before running a turn.
+2. Provide matching functions in `TurnOptions.ToolHandlers` (or call `ResolveClientTool(ctx, runID, ev.ApprovalID, output, errMsg)` manually when using `StreamRun`).
+3. Call `ClearClientTools(ctx, convID)` (e.g. via `defer`) when your process finishes.
+
+### Runs, Approvals & Streaming
+- `RunTurn(ctx, TurnOptions)` — high-level orchestrator (send + WebSocket stream + client tools + approvals + questions).
+- `RunAgent(ctx, agentID, input, convID)` / `StreamRun(ctx, runID)` / `GetRun(ctx, runID)` / `ListRuns(ctx)` / `GetRunEvents(ctx, runID)` / `CancelRun(ctx, runID)`
+- `ApproveToolCall(ctx, runID, approvalID, allowed, scope)` — `scope` is `""` (one-shot), `"site"` (browser origin permit for session), or `"session"` (allow for rest of session).
+- `AnswerQuestion(ctx, runID, questionID, answer)`
+
+### `RunEvent` Types
+
+| Constant | Wire Value | Meaning / Key Fields |
+|---|---|---|
+| `EventRunStarted` | `run_started` | Run began (`RunID`, `Agent`) |
+| `EventModelChunk` | `model_chunk` | Streamed assistant text delta (`Content`) |
+| `EventModelThinking` | `thinking_chunk` | Streamed reasoning delta (`Content`) |
+| `EventToolCall` | `tool_call` | Tool invocation started (`Tool`, `ToolCallID`, `Input`) |
+| `EventToolResult` | `tool_result` | Tool finished (`Tool`, `ToolCallID`, `Output`) |
+| `EventApprovalRequest` | `approval_request` | Waiting for `ApproveToolCall` (`ApprovalID`, `Tool`, `Input`) |
+| `EventApprovalGranted` / `Denied` | `approval_granted` / `approval_denied` | Approval resolved (`ApprovalID`, `Tool`) |
+| `EventQuestionRequest` | `question_request` | Waiting for `AnswerQuestion` (`QuestionID`, `Content`, `Input`) |
+| `EventQuestionAnswered` | `question_answered` | Question resolved (`QuestionID`) |
+| `EventClientToolRequest` | `client_tool_request` | Waiting for `ResolveClientTool` (`ApprovalID` = request ID, `Tool`, `Input`) |
+| `EventDelegateStarted` / `Completed` / `Failed` | `delegate_*` | Sub-agent delegation lifecycle (`DelegationID`, `Agent`) |
+| `EventRunCompleted` | `run_completed` | Terminal success (`PromptTokens`, `CompletionTokens`, `TotalTokens`, `DurationMS`) |
+| `EventRunFailed` | `run_failed` | Terminal failure or cancellation (`Error`, `DurationMS`) |
+
+### Automations, Recall & Team Channels
+- `ListAutomations` / `GetAutomation` / `CreateAutomation` / `UpdateAutomation` / `DeleteAutomation` / `PublishAutomation`
+- `RunAutomation(ctx, id, RunAutomationOptions)` / `ListAutomationRuns(ctx, id, status, limit)` / `GetAutomationRun(ctx, runID)`
+- `CancelAutomationRun(ctx, runID)` / `ApproveAutomationRun(ctx, runID, note)` / `RejectAutomationRun(ctx, runID, note)`
+- `TriggerAutomationWebhook(ctx, id, payload, webhookSecret)` — signs JSON body with `X-Proroots-Signature: sha256=<hex>` when `webhookSecret != ""`.
+- `StreamAutomationRun(ctx, runID)` — SSE stream yielding `AutomationEvent` until `run_finished`.
+- `SearchRecall(ctx, query, limit)` / `ListTeam(ctx)` / `ListChannels(ctx)` / `SendChannelMessage(ctx, channelID, content)`
+
+### Error Handling & Cancellation
+
+```go
+conv, err := client.GetConversation(ctx, "missing-id")
+if errors.Is(err, proroots.ErrNotFound) {
+	// HTTP 404
+}
+var apiErr *proroots.APIError
+if errors.As(err, &apiErr) {
+	fmt.Printf("HTTP %d on %s %s: %s\n", apiErr.StatusCode, apiErr.Method, apiErr.Path, apiErr.Body)
+}
+```
+
+Pass a cancellable `context.Context` (`context.WithTimeout` / `context.WithCancel`) to bound any call or stream; call `client.CancelRun(context.Background(), runID)` if you want the server to abort an in-flight run.
+
+## Related Repositories
+
+| Repository | Description |
+|---|---|
+| [threatwinds/proroots](https://github.com/threatwinds/proroots) | Proroots self-hosted agent runtime + ACP IDE bridge ([docs/acp.md](https://github.com/threatwinds/proroots/blob/main/docs/acp.md)) |
+| [threatwinds/proroots-sdk-python](https://github.com/threatwinds/proroots-sdk-python) | Python SDK (`proroots`) |
+| [threatwinds/proroots-sdk-rust](https://github.com/threatwinds/proroots-sdk-rust) | Rust SDK (`proroots`) |
+| [threatwinds/proroots-sdk-ts](https://github.com/threatwinds/proroots-sdk-ts) | TypeScript / Node.js SDK (`@threatwinds/proroots`) |
 
 ## License
 
