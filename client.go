@@ -52,10 +52,12 @@ func (e *APIError) Is(target error) bool {
 
 // Options configures a Client.
 type Options struct {
-	// BaseURL of the Proroots server (defaults to PROROOTS_URL or http://127.0.0.1:8080).
+	// BaseURL of the Proroots server (defaults to PROROOTS_URL, live runtime.json discovery, or http://127.0.0.1:8080).
 	BaseURL string
 	// AuthToken is the optional bearer token (defaults to PROROOTS_AUTH_TOKEN or PROROOTS_API_KEY).
 	AuthToken string
+	// ConfigDir overrides PROROOTS_CONFIG_DIR when discovering a local runtime.json listener.
+	ConfigDir string
 	// HTTPClient overrides the underlying HTTP client (optional).
 	HTTPClient *http.Client
 	// CallTimeout bounds ordinary JSON API requests (default 30s).
@@ -74,11 +76,15 @@ type Client struct {
 }
 
 // NewClient constructs a Proroots client from Options (falling back to
-// PROROOTS_URL and PROROOTS_AUTH_TOKEN / PROROOTS_API_KEY environment variables).
+// PROROOTS_URL, live local runtime.json discovery, DefaultBaseURL, and
+// PROROOTS_AUTH_TOKEN / PROROOTS_API_KEY environment variables).
 func NewClient(opts Options) *Client {
 	base := strings.TrimSpace(opts.BaseURL)
 	if base == "" {
 		base = strings.TrimSpace(os.Getenv("PROROOTS_URL"))
+	}
+	if base == "" {
+		base = DiscoverRuntimeURL(opts.ConfigDir)
 	}
 	if base == "" {
 		base = DefaultBaseURL

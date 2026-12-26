@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -190,6 +191,105 @@ func (c *Client) SetConversationRunMode(ctx context.Context, id, mode string) er
 		return err
 	}
 	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/run-mode", map[string]string{"run_mode": mode}, nil)
+}
+
+// SetConversationWorkspace binds a conversation to a workspace ID via PATCH /api/conversations/{id}/workspace.
+// Passing "" unbinds the conversation back to an ephemeral workspace.
+func (c *Client) SetConversationWorkspace(ctx context.Context, id, workspaceID string) error {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/workspace", map[string]string{"workspace_id": workspaceID}, nil)
+}
+
+// SetConversationModel arms (or clears with "") the conversation's selected model
+// via PATCH /api/conversations/{id}/model.
+func (c *Client) SetConversationModel(ctx context.Context, id, modelRef string) error {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/model", map[string]string{"model_ref": modelRef}, nil)
+}
+
+// SetConversationAgent selects an agent for the conversation via PATCH /api/conversations/{id}/agent.
+func (c *Client) SetConversationAgent(ctx context.Context, id, agentID string) error {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPatch, "/api/conversations/"+seg+"/agent", map[string]string{"agent_id": agentID}, nil)
+}
+
+// ListConversationMessages fetches paginated messages via GET /api/conversations/{id}/messages.
+func (c *Client) ListConversationMessages(ctx context.Context, id string, limit int, beforeID int64) (ConversationMessagesPage, error) {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return ConversationMessagesPage{}, err
+	}
+	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if beforeID > 0 {
+		q.Set("before_id", strconv.FormatInt(beforeID, 10))
+	}
+	path := "/api/conversations/" + seg + "/messages"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var out ConversationMessagesPage
+	err = c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// GetConversationTabs inspects Stateful Workspace tabs and context mode via GET /api/conversations/{id}/tabs.
+func (c *Client) GetConversationTabs(ctx context.Context, id string) (ConversationTabsState, error) {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return ConversationTabsState{}, err
+	}
+	var out ConversationTabsState
+	err = c.doJSON(ctx, http.MethodGet, "/api/conversations/"+seg+"/tabs", nil, &out)
+	return out, err
+}
+
+// GetConversationTabContent reads one Stateful Workspace tab's live viewport via
+// GET /api/conversations/{id}/tabs/content?tab_id=...
+func (c *Client) GetConversationTabContent(ctx context.Context, id, tabID string) (map[string]any, error) {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(tabID) == "" {
+		return nil, fmt.Errorf("proroots: tabID is required")
+	}
+	path := "/api/conversations/" + seg + "/tabs/content?tab_id=" + url.QueryEscape(tabID)
+	var out map[string]any
+	err = c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// UpdateConversationTabs performs a tab lifecycle or context-mode operation via
+// POST /api/conversations/{id}/tabs and returns the updated ConversationTabsState.
+func (c *Client) UpdateConversationTabs(ctx context.Context, id string, req TabActionRequest) (ConversationTabsState, error) {
+	seg, err := escapeSegment(id)
+	if err != nil {
+		return ConversationTabsState{}, err
+	}
+	var out ConversationTabsState
+	err = c.doJSON(ctx, http.MethodPost, "/api/conversations/"+seg+"/tabs", req, &out)
+	return out, err
+}
+
+// SetConversationContextMode sets the per-conversation context engine mode
+// ("" for instance default, "classic", or "stateful") via POST /api/conversations/{id}/tabs.
+func (c *Client) SetConversationContextMode(ctx context.Context, id, mode string) (ConversationTabsState, error) {
+	return c.UpdateConversationTabs(ctx, id, TabActionRequest{
+		Action:      "set_mode",
+		ContextMode: &mode,
+	})
 }
 
 // CompactConversation calls POST /api/conversations/{id}/compact.

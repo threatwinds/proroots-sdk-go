@@ -22,8 +22,9 @@ go get github.com/threatwinds/proroots-sdk-go@latest
 
 | Option | Environment Variable | Default | Notes |
 |---|---|---|---|
-| `BaseURL` | `PROROOTS_URL` | `http://127.0.0.1:8080` | Trailing slash stripped automatically |
+| `BaseURL` | `PROROOTS_URL` | Live `runtime.json` discovery, then `http://127.0.0.1:8080` | Auto-discovers running desktop/headless Proroots dynamic loopback ports |
 | `AuthToken` | `PROROOTS_AUTH_TOKEN`, then `PROROOTS_API_KEY` | *(empty)* | Sent as `Authorization: Bearer <token>` on HTTP, WebSocket, and SSE |
+| `ConfigDir` | `PROROOTS_CONFIG_DIR` | `~/.config/proroots` | Directory inspected by `DiscoverRuntimeURL` for `runtime.json` |
 | `CallTimeout` | — | `30s` | Per-request timeout when caller `ctx` has no deadline |
 | `UploadTimeout` | — | `5m` | Timeout for multipart file uploads (`UploadAttachment`) |
 
@@ -114,23 +115,40 @@ Every example below is compile-checked in CI (`go build ./examples/...`) and run
 | [automations_sse](examples/automations_sse/main.go) | HMAC-SHA256 webhook trigger (`TriggerAutomationWebhook`), live SSE (`StreamAutomationRun`), and approval gate | `AUTOMATION_ID=my-flow go run ./examples/automations_sse` |
 | [recall_and_team](examples/recall_and_team/main.go) | Cross-session memory search (`SearchRecall`), listing teammates/channels, and posting to a channel | `go run ./examples/recall_and_team` |
 | [structured_hooks](examples/structured_hooks/main.go) | `ConnectOrSpawn`, `NewTypedTool[T]`, `SchemaFor[T]` + `DecodeStructured[T]`, `OnPreToolUse`/`OnPostToolUse` hooks, per-turn overrides & `MaxCostUSD` | `go run ./examples/structured_hooks` |
+| [stateful_tabs_and_crew](examples/stateful_tabs_and_crew/main.go) | `runtime.json` auto-discovery, `SetConversationContextMode("stateful")`, Workspaces, 15-category Crew catalog, and Hybrid Knowledge Graph stats | `go run ./examples/stateful_tabs_and_crew` |
 
 ## API Reference
 
 ### Config, Models & Agents
+- `DiscoverRuntimeURL(configDir)` — inspects `<configDir>/runtime.json` and verifies the recorded loopback port is live.
 - `CheckContract(ctx)` — calls `GET /api/config` and verifies `APIContract == 1`.
 - `GetConfig(ctx)` / `GetVersion(ctx)` / `ListModels(ctx)`
+- Built-in standard agent constants: `AgentGeneral` (`"crew-general"`), `AgentPlan` (`"plan"`), `AgentExplore` (`"explore"`).
 - `ListAgents(ctx)` / `GetAgent(ctx, id)` / `CreateAgentYAML(ctx, id, yamlBytes)` / `DeleteAgent(ctx, id)` / `ReloadAgents(ctx)`
 
-### Conversations & Workspace Control
-- `CreateConversation(ctx, title, cwd)` / `GetConversation(ctx, id)` / `ListConversations(ctx, cwd, cursor)` / `DeleteConversation(ctx, id)`
-- `SetConversationTitle(ctx, id, title)` / `SetConversationCWD(ctx, id, cwd)`
+### Conversations & Stateful Workspace Tabs
+- `CreateConversation(ctx, title, cwd)` / `GetConversation(ctx, id)` / `ListConversations(ctx, cwd, cursor)` / `ListConversationMessages(ctx, id, limit, beforeID)` / `DeleteConversation(ctx, id)`
+- `SetConversationTitle(ctx, id, title)` / `SetConversationCWD(ctx, id, cwd)` / `SetConversationWorkspace(ctx, id, workspaceID)`
+- `SetConversationModel(ctx, id, modelRef)` / `SetConversationAgent(ctx, id, agentID)`
 - `SetConversationToolMode(ctx, id, mode)` — `"auto"` or `"ask"`
 - `SetConversationReasoningEffort(ctx, id, effort)` — e.g. `"low"`, `"medium"`, `"high"`
 - `SetConversationRunMode(ctx, id, mode)` — `""` (workspace default), `"sandbox"`, or `"full"`
+- `SetConversationContextMode(ctx, id, mode)` — `""` (instance default), `"classic"`, or `"stateful"`
+- `GetConversationTabs(ctx, id)` / `GetConversationTabContent(ctx, id, tabID)` / `UpdateConversationTabs(ctx, id, TabActionRequest)`
 - `CompactConversation(ctx, id)` / `UndoConversation(ctx, id)` / `RedoConversation(ctx, id)` / `ForkConversation(ctx, id)`
 - `UploadAttachment(ctx, convID, filename, mimeType, data)` / `SendMessage(ctx, convID, agentID, content, attachmentIDs)`
 - `ListCommands(ctx, convID)` / `RunSlashCommand(ctx, convID, name, argument)`
+
+### Workspaces, Team, Multi-Project Crew & Knowledge Graph
+- **Workspaces**: `ListWorkspaces` / `GetWorkspace` / `CreateWorkspace` / `UpdateWorkspace` / `DeleteWorkspace`
+- **Team & Crew**: `ListTeam` / `HireTeammate` / `CloneTeammate` / `GetTeammate` / `UpdateTeammate` / `DeleteTeammate` / `GetCrewCatalog` / `ProvisionCrew` / `HireCrewTeammate`
+- **Channels, Work Orders & Peer Activity**: `ListChannels` / `CreateChannel` / `GetChannel` / `ListChannelMessages` / `SendChannelMessage` / `SetChannelWorkspace` / `AddChannelMember` / `RemoveChannelMember` / `DeleteChannel` / `ListWorkOrders` / `ListPeerThreads` / `GetPeerThreadMessages`
+- **Cognitive Memory & Hybrid Knowledge Graph**: `GetUserProfile` / `SaveUserProfile` / `ListMemories` / `CreateMemory` / `ApproveMemory` / `DeleteMemory` / `ListAgentMemories` / `CreateAgentMemory` / `SearchRecall` / `SearchKnowledge` / `GetKnowledgeStats` / `GetKnowledge` / `CreateKnowledge` / `DeleteKnowledge` / `GetKnowledgeGraph`
+
+### Engineering & Cybersecurity Workbenches
+- **Code Audit**: `StartCodeAudit` / `ListWorkspaceCodeAudits` / `ListWorkspaceCodeAuditBranches` / `ListCodeAudits` / `GetCodeAudit` / `CancelCodeAudit` / `ListCodeAuditFindings` / `TriageCodeAuditFinding` / `RemediateCodeAuditFindings`
+- **Reverse Lab**: `ListSpecimens` / `IngestSpecimen` / `GetSpecimen` / `DeleteSpecimen` / `StartSpecimenScan` / `GetSpecimenScan`
+- **Traffic Lab**: `GetProxyStatus` / `UpdateProxyConfig` / `ListProxyExchanges` / `GetProxyExchange` / `ListProxyRules` / `CreateProxyRule` / `UpdateProxyRule` / `DeleteProxyRule` / `ListProxyIntercepts` / `DecideProxyIntercept` / `ReplayProxyRequest` / `RunProxyParamStudy`
 
 ### Client-Contributed Tools, Typed Schemas & Managed Server
 1. Build strongly-typed Go tools with zero raw JSON Schema boilerplate via `NewTypedTool[In](name, desc, fn)` (reads `json`, `desc`, and `enum` struct tags) and pass them in `TurnOptions.TypedTools` (auto-declared and auto-cleared) — or call `DeclareClientTools` / `ClearClientTools` manually.
@@ -159,6 +177,8 @@ Every example below is compile-checked in CI (`go build ./examples/...`) and run
 | `EventQuestionAnswered` | `question_answered` | Question resolved (`QuestionID`) |
 | `EventClientToolRequest` | `client_tool_request` | Waiting for `ResolveClientTool` (`ApprovalID` = request ID, `Tool`, `Input`) |
 | `EventHookRequest` | `hook_request` | Waiting for `ResolveClientHook` (`HookID`, `HookEvent`: `pre_tool_use` / `post_tool_use`, `Tool`, `Input`, `Output`) |
+| `EventTabUpdated` | `tab_updated` | Stateful Workspace tab opened, updated, scrolled, pinned, or closed (`Input`) |
+| `EventMemoryRetrieved` | `memory_retrieved` | Automatic agentic memory retrieval attached relevant entries (`Input`) |
 | `EventDelegateStarted` / `Completed` / `Failed` | `delegate_*` | Sub-agent delegation lifecycle (`DelegationID`, `Agent`) |
 | `EventRunCompleted` | `run_completed` | Terminal success (`PromptTokens`, `CompletionTokens`, `TotalTokens`, `CostUSD`, `Turns`, `StructuredOutput`, `DurationMS`) |
 | `EventRunFailed` | `run_failed` | Terminal failure or cancellation (`Error`, `DurationMS`) |

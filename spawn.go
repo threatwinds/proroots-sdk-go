@@ -4,16 +4,89 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+type runtimeDiscoveryInfo struct {
+	URL      string `json:"url"`
+	Addr     string `json:"addr"`
+	Port     int    `json:"port"`
+	PID      int    `json:"pid"`
+	Version  string `json:"version,omitempty"`
+	Headless bool   `json:"headless"`
+}
+
+func resolveDefaultConfigDir(explicit string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("PROROOTS_CONFIG_DIR")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "proroots")
+}
+
+// DiscoverRuntimeURL inspects <configDir>/runtime.json (defaulting to
+// PROROOTS_CONFIG_DIR or ~/.config/proroots/runtime.json) and returns the
+// running local Proroots server's base URL when its TCP port is actively
+// accepting connections, or "" when absent or stale.
+func DiscoverRuntimeURL(configDir string) string {
+	dir := resolveDefaultConfigDir(configDir)
+	if dir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
+	if err != nil {
+		return ""
+	}
+	var info runtimeDiscoveryInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return ""
+	}
+	rawURL := strings.TrimRight(strings.TrimSpace(info.URL), "/")
+	if rawURL == "" {
+		return ""
+	}
+	probeAddr := strings.TrimSpace(info.Addr)
+	if probeAddr == "" && info.Port > 0 {
+		probeAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(info.Port))
+	}
+	if probeAddr == "" {
+		if u, uerr := url.Parse(rawURL); uerr == nil && u.Host != "" {
+			probeAddr = u.Host
+		}
+	}
+	if host, port, serr := net.SplitHostPort(probeAddr); serr == nil {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			probeAddr = net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	if probeAddr == "" {
+		return ""
+	}
+	conn, err := net.DialTimeout("tcp", probeAddr, 150*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	_ = conn.Close()
+	return rawURL
+}
 
 // SpawnOptions configures [ConnectOrSpawn].
 type SpawnOptions struct {
@@ -37,7 +110,10 @@ type SpawnOptions struct {
 // server subprocess. Always defer mc.Close().
 type ManagedClient struct {
 	*Client
-	cmd *exec.Cmd
+	cmd       *exec.Cmd
+	waitCh    <-chan error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Spawned reports whether this handle started a local proroots subprocess.
@@ -51,28 +127,47 @@ func (m *ManagedClient) Close() error {
 	if m == nil || m.cmd == nil || m.cmd.Process == nil {
 		return nil
 	}
-	err := m.cmd.Process.Kill()
-	_ = m.cmd.Wait()
-	m.cmd = nil
-	return err
+	m.closeOnce.Do(func() {
+		m.closeErr = m.cmd.Process.Kill()
+		if m.waitCh != nil {
+			<-m.waitCh
+		}
+	})
+	return m.closeErr
 }
 
-// ConnectOrSpawn connects to an already-running Proroots server if reachable;
-// otherwise locates the local proroots binary, starts it on a free loopback
-// port with a random bearer token, waits until ready, and returns a ManagedClient.
+// ConnectOrSpawn connects to an already-running Proroots server if reachable
+// (checking BaseURL, PROROOTS_URL, runtime.json discovery, and DefaultBaseURL);
+// otherwise locates the local proroots binary, starts it in --headless mode on
+// a free loopback port with a random bearer token, waits until ready, and
+// returns a ManagedClient.
 func ConnectOrSpawn(ctx context.Context, opts SpawnOptions) (*ManagedClient, error) {
-	probeClient := NewClient(Options{
-		BaseURL:     opts.BaseURL,
-		AuthToken:   opts.AuthToken,
-		CallTimeout: 1500 * time.Millisecond,
-	})
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 1500*time.Millisecond)
-	_, err := probeClient.GetVersion(probeCtx)
-	cancelProbe()
-	if err == nil {
-		return &ManagedClient{
-			Client: NewClient(Options{BaseURL: opts.BaseURL, AuthToken: opts.AuthToken}),
-		}, nil
+	var candidates []string
+	if explicit := strings.TrimSpace(opts.BaseURL); explicit != "" {
+		candidates = append(candidates, explicit)
+	} else if envURL := strings.TrimSpace(os.Getenv("PROROOTS_URL")); envURL != "" {
+		candidates = append(candidates, envURL)
+	} else {
+		if disc := DiscoverRuntimeURL(opts.ConfigDir); disc != "" {
+			candidates = append(candidates, disc)
+		}
+		candidates = append(candidates, DefaultBaseURL)
+	}
+
+	for _, cand := range candidates {
+		probeClient := NewClient(Options{
+			BaseURL:     cand,
+			AuthToken:   opts.AuthToken,
+			CallTimeout: 1500 * time.Millisecond,
+		})
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, err := probeClient.GetVersion(probeCtx)
+		cancelProbe()
+		if err == nil {
+			return &ManagedClient{
+				Client: NewClient(Options{BaseURL: cand, AuthToken: opts.AuthToken}),
+			}, nil
+		}
 	}
 
 	bin, err := findProrootsBinary(opts.BinaryPath)
@@ -96,9 +191,12 @@ func ConnectOrSpawn(ctx context.Context, opts SpawnOptions) (*ManagedClient, err
 		token = hex.EncodeToString(raw)
 	}
 
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, "--headless")
+	hideSubprocessWindow(cmd)
 	env := append([]string(nil), os.Environ()...)
 	env = append(env,
+		"PROROOTS_HEADLESS=1",
+		"PROROOTS_NO_BROWSER=1",
 		"PROROOTS_ADDR="+addr,
 		"PROROOTS_AUTH_TOKEN="+token,
 	)
@@ -114,10 +212,14 @@ func ConnectOrSpawn(ctx context.Context, opts SpawnOptions) (*ManagedClient, err
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("proroots: spawn %s: %w", bin, err)
 	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
 
 	baseURL := "http://" + addr
 	client := NewClient(Options{BaseURL: baseURL, AuthToken: token})
-	mc := &ManagedClient{Client: client, cmd: cmd}
+	mc := &ManagedClient{Client: client, cmd: cmd, waitCh: waitCh}
 
 	timeout := opts.StartupTimeout
 	if timeout <= 0 {
@@ -130,6 +232,12 @@ func ConnectOrSpawn(ctx context.Context, opts SpawnOptions) (*ManagedClient, err
 		case <-ctx.Done():
 			_ = mc.Close()
 			return nil, ctx.Err()
+		case werr := <-waitCh:
+			mc.closeOnce.Do(func() {})
+			if werr != nil {
+				return nil, fmt.Errorf("proroots: spawned server exited prematurely: %w", werr)
+			}
+			return nil, fmt.Errorf("proroots: spawned server exited prematurely (code 0)")
 		default:
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/public/version", nil)
